@@ -1,0 +1,760 @@
+import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import { Canvas, useFrame, useThree } from '@react-three/fiber';
+import { OrbitControls, Line } from '@react-three/drei';
+import * as THREE from 'three';
+
+// ── Configuration ───────────────────────────
+const SCALE_DIV = 30;               // track scale
+const ROAD_WIDTH = 5.0;             // road width
+const TRAIL_DURATION = 5;           // seconds of trail
+const SPEED_MULTIPLIER = 1.0;       // real time
+
+// ─────────────────────────────────────────────
+// Global time
+// ─────────────────────────────────────────────
+function TimeUpdater() {
+  const timeRef = useRef(0);
+  useFrame((_, delta) => {
+    timeRef.current += delta;
+    window.__elapsedTime = timeRef.current;
+  });
+  return null;
+}
+
+// ─────────────────────────────────────────────
+// Camera Controller (unchanged)
+// ─────────────────────────────────────────────
+function CameraController({
+  view, drivers, chaseDriver, carPositions, fixView,
+  chaseSubAngle, setChaseSubAngle, chaseAngleCycle,
+}) {
+  const { camera } = useThree();
+  const orbitRef = useRef();
+  const heliAngle = useRef(0);
+  const tvStepRef = useRef(0);
+  const tvTimerRef = useRef(0);
+  const chaseTimerRef = useRef(0);
+
+  const tvSteps = useMemo(() => [
+    { type: 'heli' },
+    { type: 'chase', driverIdx: 0, angle: 'rear' },
+    { type: 'chase', driverIdx: 0, angle: 'front' },
+    { type: 'chase', driverIdx: 1, angle: 'left' },
+    { type: 'aerial' },
+    { type: 'heli' },
+  ], []);
+
+  const getCarState = useCallback((key) => carPositions.current?.[key] || null, [carPositions]);
+  const getPack = useCallback(() => {
+    const positions = [];
+    Object.values(carPositions.current || {}).forEach(s => s?.position && positions.push(s.position));
+    if (!positions.length) return { center: new THREE.Vector3(), radius: 0 };
+    const center = new THREE.Vector3();
+    positions.forEach(p => center.add(p));
+    center.divideScalar(positions.length);
+    let maxDist = 0;
+    positions.forEach(p => maxDist = Math.max(maxDist, center.distanceTo(p)));
+    return { center, radius: maxDist };
+  }, [carPositions]);
+
+  useFrame((_, delta) => {
+    if (fixView) { if (orbitRef.current) orbitRef.current.enabled = false; return; }
+    if (view === 'free') { if (orbitRef.current) orbitRef.current.enabled = true; return; }
+    if (orbitRef.current) orbitRef.current.enabled = false;
+
+    if (view === 'heli') {
+      const { center, radius } = getPack();
+      const distance = Math.max(240, radius * 3);
+      const height = distance * 0.7;
+      heliAngle.current += delta * 0.2;
+      const x = center.x + distance * Math.cos(heliAngle.current);
+      const z = center.z + distance * Math.sin(heliAngle.current);
+      camera.position.lerp(new THREE.Vector3(x, height, z), 0.05);
+      camera.lookAt(center);
+      return;
+    }
+
+    if (view === 'chase') {
+      const carState = getCarState(chaseDriver);
+      if (!carState) { camera.position.lerp(new THREE.Vector3(0, 120, 120), 0.1); camera.lookAt(0,0,0); return; }
+      if (chaseAngleCycle) {
+        chaseTimerRef.current += delta;
+        if (chaseTimerRef.current >= 3) {
+          chaseTimerRef.current = 0;
+          const angles = ['rear','front','left','right'];
+          const idx = angles.indexOf(chaseSubAngle);
+          setChaseSubAngle(angles[(idx+1)%angles.length]);
+        }
+      }
+      const { position, forward } = carState;
+      const up = new THREE.Vector3(0,1,0);
+      const right = new THREE.Vector3().crossVectors(forward, up).normalize();
+      const dist = 55, height = 30;
+      let offset;
+      switch (chaseSubAngle) {
+        case 'rear':  offset = forward.clone().multiplyScalar(-dist).add(new THREE.Vector3(0, height, 0)); break;
+        case 'front': offset = forward.clone().multiplyScalar(dist).add(new THREE.Vector3(0, height, 0)); break;
+        case 'left':  offset = right.clone().multiplyScalar(-dist).add(new THREE.Vector3(0, height, 0)); break;
+        case 'right': offset = right.clone().multiplyScalar(dist).add(new THREE.Vector3(0, height, 0)); break;
+        default:      offset = forward.clone().multiplyScalar(-dist).add(new THREE.Vector3(0, height, 0));
+      }
+      camera.position.lerp(position.clone().add(offset), 0.1);
+      camera.lookAt(position);
+      return;
+    }
+
+    if (view === 'tv') {
+      tvTimerRef.current += delta;
+      if (tvTimerRef.current >= 6) { tvTimerRef.current = 0; tvStepRef.current = (tvStepRef.current+1) % tvSteps.length; }
+      const step = tvSteps[tvStepRef.current];
+      if (step.type === 'heli') {
+        const { center, radius } = getPack();
+        const distance = Math.max(240, radius*3), height = distance*0.7;
+        heliAngle.current += delta * 0.2;
+        camera.position.lerp(new THREE.Vector3(center.x + distance*Math.cos(heliAngle.current), height, center.z + distance*Math.sin(heliAngle.current)), 0.05);
+        camera.lookAt(center);
+      } else if (step.type === 'aerial') {
+        const { center } = getPack();
+        camera.position.lerp(new THREE.Vector3(center.x, 200, center.z), 0.05);
+        camera.lookAt(center);
+      } else if (step.type === 'chase') {
+        const driverKey = drivers[step.driverIdx % drivers.length];
+        const carState = getCarState(driverKey);
+        if (!carState) return;
+        const { position, forward } = carState;
+        const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0,1,0)).normalize();
+        const dist = 55, height = 30;
+        let offset;
+        if (step.angle === 'front') offset = forward.clone().multiplyScalar(dist).add(new THREE.Vector3(0, height, 0));
+        else if (step.angle === 'left') offset = right.clone().multiplyScalar(-dist).add(new THREE.Vector3(0, height, 0));
+        else if (step.angle === 'right') offset = right.clone().multiplyScalar(dist).add(new THREE.Vector3(0, height, 0));
+        else offset = forward.clone().multiplyScalar(-dist).add(new THREE.Vector3(0, height, 0));
+        camera.position.lerp(position.clone().add(offset), 0.1);
+        camera.lookAt(position);
+      }
+    }
+  });
+
+  return <OrbitControls ref={orbitRef} enableDamping dampingFactor={0.1} minDistance={10} maxDistance={500} enabled={view==='free' && !fixView} />;
+}
+
+// ─────────────────────────────────────────────
+// Wheel trails (5‑second, 300 points)
+// ─────────────────────────────────────────────
+function WheelTrails({ leftTrail, rightTrail }) {
+  const leftBuffer = useRef([]);
+  const rightBuffer = useRef([]);
+  const leftLineRef = useRef();
+  const rightLineRef = useRef();
+
+  const leftGeom = useMemo(() => {
+    const arr = new Float32Array(300 * 3);
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    geom.setDrawRange(0, 0);
+    return geom;
+  }, []);
+  const rightGeom = useMemo(() => {
+    const arr = new Float32Array(300 * 3);
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.BufferAttribute(arr, 3));
+    geom.setDrawRange(0, 0);
+    return geom;
+  }, []);
+
+  useFrame(() => {
+    const now = window.__elapsedTime || 0;
+
+    if (leftTrail) {
+      leftBuffer.current.push({ time: now, x: leftTrail.x, y: leftTrail.y, z: leftTrail.z });
+      while (leftBuffer.current.length>0 && now-leftBuffer.current[0].time > TRAIL_DURATION) leftBuffer.current.shift();
+      if (leftBuffer.current.length > 300) leftBuffer.current.shift();
+
+      if (leftLineRef.current) {
+        const positions = leftLineRef.current.geometry.attributes.position.array;
+        for (let i = 0; i < leftBuffer.current.length; i++) {
+          const p = leftBuffer.current[i];
+          positions[i*3] = p.x;
+          positions[i*3+1] = p.y + 0.05;
+          positions[i*3+2] = p.z;
+        }
+        for (let i = leftBuffer.current.length; i < 300; i++) {
+          positions[i*3] = 0; positions[i*3+1] = -999; positions[i*3+2] = 0;
+        }
+        leftLineRef.current.geometry.attributes.position.needsUpdate = true;
+        leftLineRef.current.geometry.setDrawRange(0, leftBuffer.current.length);
+      }
+    }
+
+    if (rightTrail) {
+      rightBuffer.current.push({ time: now, x: rightTrail.x, y: rightTrail.y, z: rightTrail.z });
+      while (rightBuffer.current.length>0 && now-rightBuffer.current[0].time > TRAIL_DURATION) rightBuffer.current.shift();
+      if (rightBuffer.current.length > 300) rightBuffer.current.shift();
+
+      if (rightLineRef.current) {
+        const positions = rightLineRef.current.geometry.attributes.position.array;
+        for (let i = 0; i < rightBuffer.current.length; i++) {
+          const p = rightBuffer.current[i];
+          positions[i*3] = p.x;
+          positions[i*3+1] = p.y + 0.05;
+          positions[i*3+2] = p.z;
+        }
+        for (let i = rightBuffer.current.length; i < 300; i++) {
+          positions[i*3] = 0; positions[i*3+1] = -999; positions[i*3+2] = 0;
+        }
+        rightLineRef.current.geometry.attributes.position.needsUpdate = true;
+        rightLineRef.current.geometry.setDrawRange(0, rightBuffer.current.length);
+      }
+    }
+  });
+
+  return (
+    <>
+      <line ref={leftLineRef} geometry={leftGeom}>
+        <lineBasicMaterial color="#ffaa00" transparent opacity={0.6} depthWrite={false} />
+      </line>
+      <line ref={rightLineRef} geometry={rightGeom}>
+        <lineBasicMaterial color="#ffaa00" transparent opacity={0.6} depthWrite={false} />
+      </line>
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────
+// Car – circle sprite, name beam with GAP + TYRE
+// ─────────────────────────────────────────────
+function Car({ telemetry, color = '#E10600', driverKey, carPositions, timeOffset = 0, gap = '', tyre = '?' }) {
+  const groupRef = useRef();
+  const beamGroupRef = useRef();
+  const leftTrailPos = useRef(new THREE.Vector3());
+  const rightTrailPos = useRef(new THREE.Vector3());
+  const prevPos = useRef(new THREE.Vector3());
+  const forwardRef = useRef(new THREE.Vector3(0,0,1));
+
+  const pathData = useMemo(() => {
+    if (!telemetry?.x || !telemetry?.y || !telemetry?.speed) return null;
+    const xs = telemetry.x, ys = telemetry.y, speeds = telemetry.speed;
+    const n = xs.length;
+    if (n < 2) return null;
+
+    const worldX = xs.map(v => v / SCALE_DIV);
+    const worldZ = ys.map(v => v / SCALE_DIV);
+    const worldSpeeds = speeds.map(v => v / 72);
+
+    const cumTime = [0];
+    for (let i = 0; i < n-1; i++) {
+      const dx = worldX[i+1] - worldX[i];
+      const dz = worldZ[i+1] - worldZ[i];
+      const dist = Math.sqrt(dx*dx + dz*dz);
+      const avgSpeed = (worldSpeeds[i] + worldSpeeds[i+1]) / 2 || 0.001;
+      cumTime.push(cumTime[i] + dist / avgSpeed);
+    }
+    return { worldX, worldZ, cumTime, totalTime: cumTime[n-1] };
+  }, [telemetry]);
+
+  useFrame(() => {
+    if (!pathData || !groupRef.current) return;
+    const speedUpTime = (window.__elapsedTime || 0) * SPEED_MULTIPLIER;
+    const myTime = (speedUpTime + timeOffset) % pathData.totalTime;
+    const { cumTime, worldX, worldZ } = pathData;
+    const n = cumTime.length;
+
+    let i = 0;
+    for (; i < n-1; i++) if (cumTime[i+1] > myTime) break;
+    if (i >= n-1) i = n-2;
+
+    const t0 = cumTime[i], t1 = cumTime[i+1];
+    const frac = (t1 - t0) > 0 ? (myTime - t0) / (t1 - t0) : 0;
+
+    const pos = new THREE.Vector3(
+      worldX[i] + (worldX[i+1] - worldX[i]) * frac,
+      0.05,
+      worldZ[i] + (worldZ[i+1] - worldZ[i]) * frac
+    );
+
+    const rawForward = new THREE.Vector3().subVectors(pos, prevPos.current).normalize();
+    if (rawForward.length() > 0.01) forwardRef.current.lerp(rawForward, 0.3).normalize();
+    prevPos.current.copy(pos);
+
+    groupRef.current.position.copy(pos);
+    if (beamGroupRef.current) beamGroupRef.current.position.copy(pos);
+
+    const right = new THREE.Vector3().crossVectors(forwardRef.current, new THREE.Vector3(0,1,0)).normalize();
+    const rearOffset = forwardRef.current.clone().multiplyScalar(-1.2);
+    const halfTrack = 1.2;
+    leftTrailPos.current = pos.clone().add(rearOffset).add(right.clone().multiplyScalar(-halfTrack));
+    rightTrailPos.current = pos.clone().add(rearOffset).add(right.clone().multiplyScalar(halfTrack));
+
+    if (carPositions && driverKey) {
+      carPositions.current[driverKey] = { position: pos.clone(), forward: forwardRef.current.clone() };
+    }
+  });
+
+  const circleTexture = useMemo(() => {
+    const size = 128;
+    const canvas = document.createElement('canvas');
+    canvas.width = size; canvas.height = size;
+    const ctx = canvas.getContext('2d');
+    const gradient = ctx.createRadialGradient(size/2, size/2, 0, size/2, size/2, size/2);
+    gradient.addColorStop(0, 'white');
+    gradient.addColorStop(0.6, color);
+    gradient.addColorStop(1, 'transparent');
+    ctx.fillStyle = gradient;
+    ctx.fillRect(0, 0, size, size);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.needsUpdate = true;
+    return tex;
+  }, [color]);
+
+  // Combined name + gap + tyre texture
+  const infoTexture = useMemo(() => {
+    const canvas = document.createElement('canvas');
+    canvas.width = 256; canvas.height = 96;
+    const ctx = canvas.getContext('2d');
+    ctx.fillStyle = 'white';
+    ctx.font = 'bold 36px Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText(driverKey, 128, 40);
+    ctx.font = 'bold 20px Arial';
+    ctx.fillText(`${gap}  ${tyre}`, 128, 72);
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.minFilter = THREE.LinearFilter;
+    return tex;
+  }, [driverKey, gap, tyre]);
+
+  return (
+    <>
+      <group ref={groupRef}>
+        <sprite scale={[2.5, 2.5, 1]}>
+          <spriteMaterial map={circleTexture} transparent depthWrite={false} />
+        </sprite>
+      </group>
+
+      <group ref={beamGroupRef}>
+        <mesh position={[0, 6.0, 0]}>
+          <cylinderGeometry args={[0.2, 0.2, 10.0, 8]} />
+          <meshBasicMaterial color="#ffffff" transparent opacity={0.3} />
+        </mesh>
+        <sprite position={[0, 11.5, 0]} scale={[15, 5.5, 1]}>
+          <spriteMaterial map={infoTexture} transparent />
+        </sprite>
+      </group>
+
+      <WheelTrails leftTrail={leftTrailPos.current} rightTrail={rightTrailPos.current} />
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────
+// Track Road (smooth spline, wider)
+// ─────────────────────────────────────────────
+function TrackRoad({ telemetry, roadWidth = ROAD_WIDTH, featherWidth = 0.8 }) {
+  if (!telemetry?.x || !telemetry?.y) return null;
+  const spline = useMemo(() => {
+    const points = telemetry.x.map((x,i) => new THREE.Vector3(x/SCALE_DIV, 0, telemetry.y[i]/SCALE_DIV));
+    return new THREE.CatmullRomCurve3(points, true, 'catmullrom', 0.5);
+  }, [telemetry]);
+  const sampledPoints = useMemo(() => spline.getPoints(800), [spline]);
+
+  const { roadGeom, borderGeom } = useMemo(() => {
+    if (sampledPoints.length < 2) return {};
+    const dirs = [];
+    for (let i = 0; i < sampledPoints.length - 1; i++) {
+      dirs.push(new THREE.Vector3().subVectors(sampledPoints[i+1], sampledPoints[i]).normalize());
+    }
+    dirs.push(dirs[dirs.length-1]);
+    const up = new THREE.Vector3(0,1,0);
+
+    const rVerts=[], rIdx=[], rUV=[];
+    for (let i=0; i<sampledPoints.length; i++) {
+      const perp = new THREE.Vector3().crossVectors(dirs[i], up).normalize().multiplyScalar(roadWidth/2);
+      const l = sampledPoints[i].clone().add(perp), r = sampledPoints[i].clone().sub(perp);
+      rVerts.push(l.x,l.y,l.z, r.x,r.y,r.z);
+      rUV.push(0, i/sampledPoints.length, 1, i/sampledPoints.length);
+      if (i>0) { const b=(i-1)*2; rIdx.push(b,b+1,b+2); rIdx.push(b+1,b+3,b+2); }
+    }
+    const roadGeom = new THREE.BufferGeometry();
+    roadGeom.setAttribute('position', new THREE.Float32BufferAttribute(rVerts,3));
+    roadGeom.setAttribute('uv', new THREE.Float32BufferAttribute(rUV,2));
+    roadGeom.setIndex(rIdx);
+    roadGeom.computeVertexNormals();
+
+    const totalW = roadWidth + featherWidth*2;
+    const bVerts=[], bIdx=[], bAlpha=[];
+    for (let i=0; i<sampledPoints.length; i++) {
+      const perp = new THREE.Vector3().crossVectors(dirs[i], up).normalize().multiplyScalar(totalW/2);
+      const l = sampledPoints[i].clone().add(perp), r = sampledPoints[i].clone().sub(perp);
+      bVerts.push(l.x,l.y,l.z, r.x,r.y,r.z);
+      bAlpha.push(0, 1);
+      if (i>0) { const b=(i-1)*2; bIdx.push(b,b+1,b+2); bIdx.push(b+1,b+3,b+2); }
+    }
+    const borderGeom = new THREE.BufferGeometry();
+    borderGeom.setAttribute('position', new THREE.Float32BufferAttribute(bVerts,3));
+    borderGeom.setAttribute('alpha', new THREE.Float32BufferAttribute(bAlpha,1));
+    borderGeom.setIndex(bIdx);
+    borderGeom.computeVertexNormals();
+    return { roadGeom, borderGeom };
+  }, [sampledPoints, roadWidth, featherWidth]);
+
+  const borderMat = useMemo(() => new THREE.ShaderMaterial({
+    vertexShader: `attribute float alpha; varying float vAlpha; void main() { vAlpha = alpha; gl_Position = projectionMatrix * modelViewMatrix * vec4(position,1.0); }`,
+    fragmentShader: `varying float vAlpha; void main() { gl_FragColor = vec4(0.12,0.12,0.12, vAlpha*0.35); }`,
+    transparent: true, depthWrite: false, side: THREE.DoubleSide,
+  }), []);
+
+  return (
+    <>
+      <mesh geometry={roadGeom}>
+        <meshStandardMaterial color="#111" roughness={0.8} side={THREE.DoubleSide} />
+      </mesh>
+      <mesh geometry={borderGeom} material={borderMat} />
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────
+// Track Edge Lights
+// ─────────────────────────────────────────────
+function TrackEdgeLights({ telemetry, roadWidth = ROAD_WIDTH, color = '#44ddff' }) {
+  if (!telemetry?.x || !telemetry?.y) return null;
+  const spline = useMemo(() => {
+    const points = telemetry.x.map((x,i) => new THREE.Vector3(x/SCALE_DIV, 0, telemetry.y[i]/SCALE_DIV));
+    return new THREE.CatmullRomCurve3(points, true, 'catmullrom', 0.5);
+  }, [telemetry]);
+  const sampledPoints = useMemo(() => spline.getPoints(800), [spline]);
+
+  const { leftPoints, rightPoints } = useMemo(() => {
+    if (sampledPoints.length < 2) return { leftPoints: [], rightPoints: [] };
+    const dirs = [];
+    for (let i = 0; i < sampledPoints.length-1; i++) dirs.push(new THREE.Vector3().subVectors(sampledPoints[i+1], sampledPoints[i]).normalize());
+    dirs.push(dirs[dirs.length-1]);
+    const up = new THREE.Vector3(0,1,0);
+    const left = [], right = [];
+    for (let i = 0; i < sampledPoints.length; i++) {
+      const perp = new THREE.Vector3().crossVectors(dirs[i], up).normalize().multiplyScalar(roadWidth/2);
+      left.push([sampledPoints[i].x + perp.x, 0.02, sampledPoints[i].z + perp.z]);
+      right.push([sampledPoints[i].x - perp.x, 0.02, sampledPoints[i].z - perp.z]);
+    }
+    return { leftPoints: left, rightPoints: right };
+  }, [sampledPoints, roadWidth]);
+
+  return (
+    <>
+      <Line points={leftPoints} color={color} lineWidth={1} />
+      <Line points={rightPoints} color={color} lineWidth={1} />
+    </>
+  );
+}
+
+// ─────────────────────────────────────────────
+// Track Walls
+// ─────────────────────────────────────────────
+function TrackWalls({ telemetry, roadWidth = ROAD_WIDTH, wallHeight = 1.5 }) {
+  if (!telemetry?.x || !telemetry?.y) return null;
+  const spline = useMemo(() => {
+    const points = telemetry.x.map((x,i) => new THREE.Vector3(x/SCALE_DIV, 0, telemetry.y[i]/SCALE_DIV));
+    return new THREE.CatmullRomCurve3(points, true, 'catmullrom', 0.5);
+  }, [telemetry]);
+  const sampledPoints = useMemo(() => spline.getPoints(800), [spline]);
+
+  const wallsGeom = useMemo(() => {
+    if (sampledPoints.length < 2) return new THREE.BufferGeometry();
+    const dirs = [];
+    for (let i = 0; i < sampledPoints.length-1; i++) dirs.push(new THREE.Vector3().subVectors(sampledPoints[i+1], sampledPoints[i]).normalize());
+    dirs.push(dirs[dirs.length-1]);
+    const up = new THREE.Vector3(0,1,0);
+
+    const verts = [], idx = [];
+    for (let i = 0; i < sampledPoints.length-1; i++) {
+      const p = sampledPoints[i], pNext = sampledPoints[i+1];
+      const dir = dirs[i];
+      const perp = new THREE.Vector3().crossVectors(dir, up).normalize();
+      const halfW = roadWidth/2;
+
+      const lBase = p.clone().add(perp.clone().multiplyScalar(halfW));
+      const lBaseNext = pNext.clone().add(perp.clone().multiplyScalar(halfW));
+      const lTop = lBase.clone().add(new THREE.Vector3(0, wallHeight, 0));
+      const lTopNext = lBaseNext.clone().add(new THREE.Vector3(0, wallHeight, 0));
+
+      const rBase = p.clone().add(perp.clone().multiplyScalar(-halfW));
+      const rBaseNext = pNext.clone().add(perp.clone().multiplyScalar(-halfW));
+      const rTop = rBase.clone().add(new THREE.Vector3(0, wallHeight, 0));
+      const rTopNext = rBaseNext.clone().add(new THREE.Vector3(0, wallHeight, 0));
+
+      const baseIdx = verts.length/3;
+      verts.push(lBase.x, lBase.y, lBase.z, lTop.x, lTop.y, lTop.z,
+                lBaseNext.x, lBaseNext.y, lBaseNext.z, lTopNext.x, lTopNext.y, lTopNext.z);
+      idx.push(baseIdx, baseIdx+1, baseIdx+2, baseIdx+1, baseIdx+3, baseIdx+2);
+
+      const rightBaseIdx = verts.length/3;
+      verts.push(rBase.x, rBase.y, rBase.z, rTop.x, rTop.y, rTop.z,
+                rBaseNext.x, rBaseNext.y, rBaseNext.z, rTopNext.x, rTopNext.y, rTopNext.z);
+      idx.push(rightBaseIdx, rightBaseIdx+1, rightBaseIdx+2, rightBaseIdx+1, rightBaseIdx+3, rightBaseIdx+2);
+    }
+    const geom = new THREE.BufferGeometry();
+    geom.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+    geom.setIndex(idx);
+    geom.computeVertexNormals();
+    return geom;
+  }, [sampledPoints, roadWidth, wallHeight]);
+
+  return (
+    <mesh geometry={wallsGeom}>
+      <meshStandardMaterial color="#888" transparent opacity={0.5} side={THREE.DoubleSide} depthWrite={false} />
+    </mesh>
+  );
+}
+
+// ─────────────────────────────────────────────
+// Leaderboard component
+// ─────────────────────────────────────────────
+function Leaderboard({ driverKeys, carColors, gaps, tyres, minimized, onToggle }) {
+  return (
+    <div style={{
+      position:'absolute', left:20, top:100, zIndex:20,
+      background:'rgba(255,255,255,0.08)', backdropFilter:'blur(16px)', WebkitBackdropFilter:'blur(16px)',
+      borderRadius:16, border:'1px solid rgba(255,255,255,0.15)',
+      padding: minimized?'8px 12px':'16px', color:'white', fontFamily:'Arial',
+      minWidth: minimized?40:200, transition:'all 0.3s ease',
+      boxShadow:'0 4px 30px rgba(0,0,0,0.3)'
+    }}>
+      <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom: minimized?0:10 }}>
+        {!minimized && <strong style={{ fontSize:14 }}>🏁 LEADERBOARD</strong>}
+        <button onClick={onToggle}
+          style={{ background:'transparent', border:'none', color:'white', fontSize:18, cursor:'pointer', padding:0, lineHeight:1, opacity:0.8 }}>
+          {minimized ? '▶' : '◀'}
+        </button>
+      </div>
+      {!minimized && (
+        <div style={{ fontSize:12 }}>
+          {driverKeys.map((driver, idx) => (
+            <div key={driver} style={{ display:'flex', alignItems:'center', gap:6, marginBottom:6 }}>
+              <span style={{ color:'#aaa', width:20 }}>{idx+1}.</span>
+              <span style={{ display:'inline-block', width:10, height:10, borderRadius:'50%',
+                             backgroundColor: carColors[idx % carColors.length], boxShadow:'0 0 6px currentColor' }} />
+              <span style={{ flex:1 }}>{driver}</span>
+              <span style={{ color:'#aaa', marginRight:4 }}>{tyres[driver]}</span>
+              <span style={{ color: gaps[driver]==='LEADER'?'#0f0':'#ff0', fontWeight:'bold', minWidth:50 }}>{gaps[driver]}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ─────────────────────────────────────────────
+// Main App
+// ─────────────────────────────────────────────
+export default function App() {
+  const [data, setData] = useState(null);
+  const [view, setView] = useState('tv');
+  const [chaseDriver, setChaseDriver] = useState('');
+  const [fixView, setFixView] = useState(false);
+  const [chaseSubAngle, setChaseSubAngle] = useState('rear');
+  const [chaseAngleCycle, setChaseAngleCycle] = useState(true);
+  const carPositions = useRef({});
+
+  const [leaderboardMin, setLeaderboardMin] = useState(false);
+  const [transcriptMin, setTranscriptMin] = useState(false);
+
+  useEffect(() => {
+    if (data) {
+      window.__telemetryData = data;
+      const keys = Object.keys(data).sort();
+      if (keys.length) setChaseDriver(keys[0]);
+    }
+    return () => delete window.__telemetryData;
+  }, [data]);
+
+  useEffect(() => {
+    fetch('/monaco_3d_data.json')
+      .then(res => res.json())
+      .then(setData)
+      .catch(err => console.error('Data fetch failed:', err));
+  }, []);
+
+  const driverKeys = data ? Object.keys(data).sort() : [];
+  const carColors = ['#E10600','#00D2BE','#F596C8','#F0C800','#469BFF','#B8B8B8',
+                     '#FF69B4','#8A2BE2','#7FFF00','#FF4500','#1E90FF','#FFD700',
+                     '#32CD32','#FF8C00','#DC143C','#00CED1','#9400D3','#FF1493',
+                     '#00FA9A','#FFD700'];
+
+  // Compute each driver's reference lap time (seconds)
+  const driverLapTimes = useMemo(() => {
+    const times = {};
+    driverKeys.forEach(key => {
+      const d = data[key];
+      if (!d?.speed) { times[key] = Infinity; return; }
+      const speeds = d.speed.map(v => v / 72);
+      const xs = d.x.map(v => v / SCALE_DIV);
+      const zs = d.y.map(v => v / SCALE_DIV);
+      let t = 0;
+      for (let i = 0; i < speeds.length - 1; i++) {
+        const dx = xs[i + 1] - xs[i];
+        const dz = zs[i + 1] - zs[i];
+        const dist = Math.sqrt(dx * dx + dz * dz);
+        const avgSpd = (speeds[i] + speeds[i + 1]) / 2 || 0.001;
+        t += dist / avgSpd;
+      }
+      times[key] = t;
+    });
+    return times;
+  }, [data, driverKeys]);
+
+  // Sort drivers by lap time (fastest first)
+  const sortedDrivers = useMemo(() => {
+    return [...driverKeys].sort((a, b) => (driverLapTimes[a] || 0) - (driverLapTimes[b] || 0));
+  }, [driverKeys, driverLapTimes]);
+
+  // Gaps to leader
+  const gaps = useMemo(() => {
+    if (sortedDrivers.length === 0) return {};
+    const leaderTime = driverLapTimes[sortedDrivers[0]];
+    const gapObj = {};
+    sortedDrivers.forEach(key => {
+      if (key === sortedDrivers[0]) {
+        gapObj[key] = 'LEADER';
+      } else {
+        const diff = driverLapTimes[key] - leaderTime;
+        gapObj[key] = `+${diff.toFixed(3)}s`;
+      }
+    });
+    return gapObj;
+  }, [sortedDrivers, driverLapTimes]);
+
+  // Tyre info
+  const tyres = useMemo(() => {
+    const map = {};
+    driverKeys.forEach(key => {
+      map[key] = data?.[key]?.tyre || '?';
+    });
+    return map;
+  }, [data, driverKeys]);
+
+  // Time offsets – NOW IN RACE ORDER (leader first, then 2 sec gaps)
+  const offsets = useMemo(() => {
+    if (!data || driverKeys.length === 0) return [];
+    const delayPerPosition = 2.0; // seconds between each car
+    const offsetMap = {};
+    sortedDrivers.forEach((key, idx) => {
+      offsetMap[key] = idx * delayPerPosition;
+    });
+    return driverKeys.map(key => offsetMap[key] || 0);
+  }, [data, driverKeys, sortedDrivers]);
+
+  if (!data) {
+    return <div style={{ color:'white', padding:'2rem', background:'#050518', height:'100vh' }}>Loading Telemetry...</div>;
+  }
+
+  return (
+    <div style={{
+      width:'100vw', height:'100vh',
+      background:'radial-gradient(circle at 50% 50%, #0a0a2e, #050518)',
+      position:'relative', overflow:'hidden'
+    }}>
+      {/* Camera controls */}
+      <div style={{ position:'absolute', top:10, left:10, zIndex:10, display:'flex', gap:5, flexWrap:'wrap', alignItems:'center',
+                    background:'rgba(10,10,30,0.7)', padding:'8px', borderRadius:8 }}>
+        {['free','heli','chase','tv'].map(mode => (
+          <button key={mode} onClick={()=>setView(mode)}
+            style={{ padding:'6px 12px', background: view===mode?'#c084fc':'#333', color:'white', border:'none', borderRadius:4, cursor:'pointer', textTransform:'capitalize' }}>
+            {mode}
+          </button>
+        ))}
+        <button onClick={()=>setFixView(!fixView)}
+          style={{ padding:'6px 12px', background: fixView?'#e74c3c':'#555', color:'white', border:'none', borderRadius:4, cursor:'pointer', marginLeft:10 }}>
+          {fixView ? '🔒 Fixed' : '🔓 Varying'}
+        </button>
+        {view === 'chase' && (
+          <>
+            <select value={chaseDriver} onChange={e=>setChaseDriver(e.target.value)} style={{ padding:'4px 8px', borderRadius:4, background:'#222', color:'white', border:'1px solid #555', marginLeft:5 }}>
+              {driverKeys.map(d=><option key={d} value={d}>{d}</option>)}
+            </select>
+            <button onClick={()=>{ const idx=driverKeys.indexOf(chaseDriver); setChaseDriver(driverKeys[(idx+1)%driverKeys.length]); }}
+              style={{ padding:'4px 8px', background:'#555', color:'white', border:'none', borderRadius:4, cursor:'pointer' }}>↻</button>
+            {['rear','front','left','right'].map(angle=>(
+              <button key={angle} onClick={()=>{ setChaseSubAngle(angle); setChaseAngleCycle(false); }}
+                style={{ padding:'4px 8px', background: chaseSubAngle===angle && !chaseAngleCycle?'#c084fc':'#444', color:'white', border:'none', borderRadius:4, cursor:'pointer', textTransform:'capitalize' }}>
+                {angle}
+              </button>
+            ))}
+            <button onClick={()=>setChaseAngleCycle(p=>!p)}
+              style={{ padding:'4px 8px', background: chaseAngleCycle?'#27ae60':'#666', color:'white', border:'none', borderRadius:4, cursor:'pointer' }}>
+              {chaseAngleCycle ? 'Auto ON' : 'Auto OFF'}
+            </button>
+          </>
+        )}
+      </div>
+
+      {/* Leaderboard */}
+      <Leaderboard
+        driverKeys={sortedDrivers}
+        carColors={carColors}
+        gaps={gaps}
+        tyres={tyres}
+        minimized={leaderboardMin}
+        onToggle={() => setLeaderboardMin(!leaderboardMin)}
+      />
+
+      {/* Radio transcript */}
+      <div style={{
+        position:'absolute', right:20, top:100, zIndex:20,
+        background:'rgba(0,0,0,0.7)', backdropFilter:'blur(8px)', WebkitBackdropFilter:'blur(8px)',
+        borderRadius:16, border:'1px solid rgba(255,255,255,0.2)',
+        padding: transcriptMin?'8px 12px':'16px', color:'white', fontFamily:'Arial',
+        minWidth: transcriptMin?40:220, maxWidth:280, transition:'all 0.3s ease',
+        boxShadow:'0 4px 30px rgba(0,0,0,0.3)'
+      }}>
+        <div style={{ display:'flex', justifyContent:'space-between', alignItems:'center', marginBottom: transcriptMin?0:10 }}>
+          {!transcriptMin && <strong style={{ fontSize:14 }}>📻 TEAM RADIO</strong>}
+          <button onClick={()=>setTranscriptMin(!transcriptMin)}
+            style={{ background:'transparent', border:'none', color:'white', fontSize:18, cursor:'pointer', padding:0, lineHeight:1, opacity:0.8 }}>
+            {transcriptMin ? '◀' : '▶'}
+          </button>
+        </div>
+        {!transcriptMin && (
+          <div style={{ fontSize:12, maxHeight:200, overflowY:'auto' }}>
+            {['LEC: Box, box.','VER: Tyres are gone.','HAM: I think I have damage.','ALO: Leave me alone, I know what I\'m doing.','SAI: What\'s the gap behind?'].map((msg,i)=>(
+              <div key={i} style={{ marginBottom:8, paddingLeft:8, borderLeft:'2px solid rgba(255,255,255,0.5)' }}>
+                <span style={{ color:'#ffaa00', fontWeight:'bold' }}>{msg.split(':')[0]}</span>
+                <span style={{ marginLeft:6, opacity:0.95 }}>{msg.split(':')[1]}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* 3D Canvas */}
+      <Canvas camera={{ position:[0,180,180] }} style={{ position:'absolute', top:0, left:0 }}>
+        <color attach="background" args={['#0a0a2e']} />
+        <ambientLight intensity={1} />
+        <TimeUpdater />
+
+        <TrackRoad telemetry={data[driverKeys[0]]} roadWidth={ROAD_WIDTH} featherWidth={0.8} />
+        <TrackWalls telemetry={data[driverKeys[0]]} roadWidth={ROAD_WIDTH} wallHeight={1.5} />
+        <TrackEdgeLights telemetry={data[driverKeys[0]]} roadWidth={ROAD_WIDTH} color="#44ddff" />
+
+        {driverKeys.map((key, idx) => (
+          <Car
+            key={key}
+            telemetry={data[key]}
+            color={carColors[idx % carColors.length]}
+            driverKey={key}
+            carPositions={carPositions}
+            timeOffset={offsets[idx]}
+            gap={gaps[key]}
+            tyre={tyres[key]}
+          />
+        ))}
+
+        <CameraController
+          view={view} drivers={driverKeys} chaseDriver={chaseDriver}
+          carPositions={carPositions} fixView={fixView}
+          chaseSubAngle={chaseSubAngle} setChaseSubAngle={setChaseSubAngle}
+          chaseAngleCycle={chaseAngleCycle}
+        />
+      </Canvas>
+    </div>
+  );
+}
